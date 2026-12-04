@@ -3,6 +3,8 @@
 //   frametime.exe                                  interactive
 //   frametime.exe --bench --label=instanced        scripted run, writes csv
 //   frametime.exe --bench --instanced=0 --label=naive
+//   frametime.exe --golden=write                   save reference images
+//   frametime.exe --golden=check                   compare, exit 1 on change
 //
 // in bench mode the camera follows a fixed path at a fixed timestep, so two
 // runs with the same flags see exactly the same frames
@@ -18,6 +20,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <vector>
@@ -26,6 +29,7 @@
 #include "shader.h"
 #include "benchmark.h"
 #include "frustum.h"
+#include "golden.h"
 #include "gpuprofiler.h"
 #include "shadowmap.h"
 
@@ -59,9 +63,10 @@ void APIENTRY glDebugCallback(GLenum source, GLenum type, GLuint id,
                               GLenum severity, GLsizei /*length*/,
                               const GLchar* message, const void* /*userParam*/) {
     // nvidia chatter that says nothing about correctness:
+    //   131169 the driver telling us it allocated a renderbuffer
     //   131185 buffer memory placement
     //   131204 a sampler uniform pointing at a texture unit we are not using
-    if (id == 131185 || id == 131204) return;
+    if (id == 131169 || id == 131185 || id == 131204) return;
 
     const char* sourceStr = "other";
     switch (source) {
@@ -107,7 +112,9 @@ bool gShadowPCF   = true;
 bool gShadowDebug = false;
 bool gDumpTimings = false;
 bool gInstanced   = true;
-bool gCulling     = true;
+// off by default: the benchmark showed it is a net loss at this scale.
+// 0.28 ms of cpu to save 0.05 ms of gpu. F5 still turns it on
+bool gCulling     = false;
 
 void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
     if (action != GLFW_PRESS) return;
@@ -361,6 +368,14 @@ int main(int argc, char** argv) {
     Camera camera;
     GpuProfiler profiler;
 
+    Golden golden(Golden::parseMode(argc, argv), Golden::parseDir(argc, argv),
+                  sceneCentre, sceneRadius);
+    if (golden.active() && !golden.init()) {
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return EXIT_FAILURE;
+    }
+
     Benchmark benchmark(benchConfig, sceneCentre, sceneRadius);
     if (benchmark.enabled()) {
         // raw samples, not smoothed: percentiles over a filtered signal would
@@ -405,9 +420,14 @@ int main(int argc, char** argv) {
     // cubes are unit sized, so half an edge in every direction
     const glm::vec3 cubeHalfExtent{0.5f, 0.5f, 0.5f};
 
-    double lastTime      = glfwGetTime();
-    double titleCooldown = 0.0;
-    int    framesThisSec = 0;
+    double        lastTime      = glfwGetTime();
+    double        titleCooldown = 0.0;
+    int           framesThisSec = 0;
+    std::uint64_t frameIndex    = 0;
+
+    // scripted modes must not read the wall clock for anything the picture
+    // depends on, or two runs of identical code render different images
+    constexpr double kScriptedTimestep = 1.0 / 60.0;
 
     while (!glfwWindowShouldClose(window)) {
         const double now          = glfwGetTime();
@@ -416,7 +436,9 @@ int main(int argc, char** argv) {
 
         glfwPollEvents();
 
-        if (benchmark.enabled()) {
+        if (golden.active()) {
+            golden.driveCamera(camera);
+        } else if (benchmark.enabled()) {
             // no shader reload, no mouse, no wall clock. the only input is
             // the frame number
             benchmark.driveCamera(camera);
@@ -427,12 +449,27 @@ int main(int argc, char** argv) {
         }
 
         glfwGetFramebufferSize(window, &width, &height);
-        const float aspect = static_cast<float>(width) /
-                             static_cast<float>(height > 0 ? height : 1);
+
+        // golden mode renders into a fixed-size offscreen buffer so the
+        // reference images never depend on the window
+        const GLuint targetFbo    = golden.active() ? golden.framebuffer() : 0u;
+        const int    targetWidth  = golden.active() ? golden.width()  : width;
+        const int    targetHeight = golden.active() ? golden.height() : height;
+
+        const float aspect = static_cast<float>(targetWidth) /
+                             static_cast<float>(targetHeight > 0 ? targetHeight : 1);
+
+        // in golden or bench mode the clock is the frame counter, not the
+        // wall clock. this is what makes a run reproducible: the lights are
+        // in the same place on frame 500 every single time
+        const bool scripted = golden.active() || benchmark.enabled();
+        const double sceneTime = scripted
+            ? static_cast<double>(frameIndex) * kScriptedTimestep
+            : now;
 
         // walk the lights around the grid. radius differs per light so they
         // drift apart instead of orbiting in lockstep
-        const float t = static_cast<float>(now);
+        const float t = static_cast<float>(sceneTime);
         for (int i = 0; i < kPointLightCount; ++i) {
             const float phase  = t * 0.45f + i * 1.57f;
             const float orbit  = 16.0f + i * 6.0f;
@@ -485,7 +522,7 @@ int main(int argc, char** argv) {
         glVertexArrayVertexBuffer(vao, 1, instanceVbo, 0, sizeof(glm::mat4));
         glBindVertexArray(vao);
         drawScene(instanceCount);
-        shadowMap.endPass(width, height);
+        shadowMap.endPass(targetFbo, targetWidth, targetHeight);
         profiler.pop();
 
         // ---- pass 2: the camera's view, reading that depth --------------
@@ -570,8 +607,16 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (golden.active()) {
+            golden.consumeFrame();
+            if (golden.finished()) {
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+        }
+
         glfwSwapBuffers(window);
 
+        ++frameIndex;
         framesThisSec++;
         titleCooldown += deltaSeconds;
         if (titleCooldown >= 0.5) {
@@ -609,7 +654,9 @@ int main(int argc, char** argv) {
     glDeleteBuffers(1, &instanceVbo);
     glDeleteBuffers(1, &visibleVbo);
 
+    const int goldenExit = golden.exitCode();
+
     glfwDestroyWindow(window);
     glfwTerminate();
-    return EXIT_SUCCESS;
+    return goldenExit;
 }

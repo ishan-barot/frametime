@@ -26,8 +26,9 @@ public:
     // binds the framebuffer and clears it. draw the scene after this
     void beginPass();
 
-    // restores the default framebuffer and the viewport you pass in
-    void endPass(int windowWidth, int windowHeight);
+    // restores the framebuffer you name and the viewport you pass in.
+    // targetFbo is 0 for the window, or an offscreen fbo in golden mode
+    void endPass(GLuint targetFbo, int viewportWidth, int viewportHeight);
 
     void bindTexture(GLuint unit) const;
 

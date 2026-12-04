@@ -57,10 +57,10 @@ void ShadowMap::beginPass() {
     glCullFace(GL_FRONT);
 }
 
-void ShadowMap::endPass(int windowWidth, int windowHeight) {
+void ShadowMap::endPass(GLuint targetFbo, int viewportWidth, int viewportHeight) {
     glCullFace(GL_BACK);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, windowWidth, windowHeight);
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+    glViewport(0, 0, viewportWidth, viewportHeight);
 }
 
 void ShadowMap::bindTexture(GLuint unit) const {

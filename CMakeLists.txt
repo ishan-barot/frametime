@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(glfw3 CONFIG REQUIRED)
 find_package(glad  CONFIG REQUIRED)
 find_package(glm   CONFIG REQUIRED)
+find_package(Stb REQUIRED)
 
 add_executable(frametime
   src/main.cpp
@@ -17,9 +18,10 @@ add_executable(frametime
   src/gpuprofiler.cpp
   src/frustum.cpp
   src/benchmark.cpp
+  src/golden.cpp
 )
 
-target_include_directories(frametime PRIVATE src)
+target_include_directories(frametime PRIVATE src ${Stb_INCLUDE_DIR})
 
 target_link_libraries(frametime PRIVATE
   glfw
