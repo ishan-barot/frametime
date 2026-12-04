@@ -1,5 +1,5 @@
-// frametime - M5: per-pass gpu timing with timestamp queries. F3 dumps the
-// current breakdown to the console
+// frametime - M6: gpu instancing. F4 flips between one draw call per cube and
+// one draw call for all of them, so the cost shows up live in the profiler
 // right mouse to look, wasd to move, q/e down and up, shift to sprint, esc quits
 
 #include <glad/glad.h>
@@ -31,8 +31,10 @@ constexpr int kInitialHeight = 720;
 
 // bump this to make the scene heavier. 32 gives 1024 cubes, which is already
 // enough for the draw call cost to show up in the frame time
-constexpr int   kGridSide    = 32;
-constexpr float kGridSpacing = 2.2f;
+// 160x160 = 25,600 cubes. big enough that per-draw cpu cost dominates in
+// naive mode, which is the whole point of the comparison
+constexpr int   kGridSide    = 160;
+constexpr float kGridSpacing = 1.5f;
 
 struct Vertex {
     glm::vec3 position;
@@ -95,6 +97,7 @@ void framebufferSizeCallback(GLFWwindow* /*window*/, int width, int height) {
 bool gShadowPCF   = true;
 bool gShadowDebug = false;
 bool gDumpTimings = false;
+bool gInstanced   = true;
 
 void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
     if (action != GLFW_PRESS) return;
@@ -103,6 +106,7 @@ void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int 
     if (key == GLFW_KEY_F1)     gShadowPCF   = !gShadowPCF;
     if (key == GLFW_KEY_F2)     gShadowDebug = !gShadowDebug;
     if (key == GLFW_KEY_F3)     gDumpTimings = true;
+    if (key == GLFW_KEY_F4)     gInstanced   = !gInstanced;
 }
 
 // a unit cube as 24 vertices, not 8. each corner appears three times because
@@ -260,6 +264,11 @@ int main() {
         glVertexArrayAttribBinding(vao, attribute.index, 0);
     }
 
+    // ---- instance buffer ------------------------------------------------
+    // filled further down once the model matrices exist
+    GLuint instanceVbo = 0;
+    glCreateBuffers(1, &instanceVbo);
+
     // ---- scene ----------------------------------------------------------
     // one model matrix per cube, built once. right now every cube costs its
     // own draw call, which is deliberate: this is the baseline number that
@@ -279,8 +288,27 @@ int main() {
             models.push_back(glm::translate(glm::mat4(1.0f), {fx, fy, fz}));
         }
     }
-    std::printf("scene: %zu cubes, %zu draw calls per frame\n",
-                models.size(), models.size());
+    std::printf("scene: %zu cubes\n", models.size());
+
+    // one mat4 per cube, uploaded once. nothing here changes per frame, which
+    // is exactly why it can live on the gpu instead of being re-sent
+    glNamedBufferStorage(instanceVbo,
+        static_cast<GLsizeiptr>(models.size() * sizeof(glm::mat4)),
+        models.data(), 0);
+
+    // binding point 1 carries per-instance data. the divisor is what makes it
+    // advance once per instance rather than once per vertex
+    glVertexArrayVertexBuffer(vao, 1, instanceVbo, 0, sizeof(glm::mat4));
+    glVertexArrayBindingDivisor(vao, 1, 1);
+
+    // a mat4 is four vec4 attributes as far as the vertex fetch is concerned
+    for (GLuint column = 0; column < 4; ++column) {
+        const GLuint location = 3 + column;
+        glEnableVertexArrayAttrib(vao, location);
+        glVertexArrayAttribFormat(vao, location, 4, GL_FLOAT, GL_FALSE,
+                                  column * static_cast<GLuint>(sizeof(glm::vec4)));
+        glVertexArrayAttribBinding(vao, location, 1);
+    }
 
     // ---- shaders --------------------------------------------------------
     const std::filesystem::path shaderDir(FRAMETIME_SHADER_DIR);
@@ -293,7 +321,7 @@ int main() {
         return EXIT_FAILURE;
     }
 
-    ShadowMap shadowMap(2048);
+    ShadowMap shadowMap(4096);
 
     // the light's projection box has to contain the whole scene. too small and
     // shadows get clipped at the edges, too large and they turn blocky
@@ -310,6 +338,25 @@ int main() {
         pointLights[i].colour = kPointLightColours[i];
         pointLights[i].radius = 26.0f;
     }
+
+    const GLsizei indexCount   = static_cast<GLsizei>(cubeIndices.size());
+    const GLsizei instanceCount = static_cast<GLsizei>(models.size());
+
+    // both paths run the same shader against the same buffers. the only
+    // difference is how many draw calls it takes, which keeps the comparison
+    // honest: no extra vertex work, no different shader, just submission cost
+    const auto drawScene = [&]() {
+        if (gInstanced) {
+            glDrawElementsInstanced(GL_TRIANGLES, indexCount,
+                                    GL_UNSIGNED_INT, nullptr, instanceCount);
+        } else {
+            for (GLsizei i = 0; i < instanceCount; ++i) {
+                glDrawElementsInstancedBaseInstance(
+                    GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr,
+                    1, static_cast<GLuint>(i));
+            }
+        }
+    };
 
     double lastTime      = glfwGetTime();
     double titleCooldown = 0.0;
@@ -356,12 +403,7 @@ int main() {
         depth.setMat4("uLightSpace", lightSpace);
 
         glBindVertexArray(vao);
-        for (const glm::mat4& model : models) {
-            depth.setMat4("uModel", model);
-            glDrawElements(GL_TRIANGLES,
-                           static_cast<GLsizei>(cubeIndices.size()),
-                           GL_UNSIGNED_INT, nullptr);
-        }
+        drawScene();
         shadowMap.endPass(width, height);
         profiler.pop();
 
@@ -407,12 +449,7 @@ int main() {
         }
 
         glBindVertexArray(vao);
-        for (const glm::mat4& model : models) {
-            basic.setMat4("uModel", model);
-            glDrawElements(GL_TRIANGLES,
-                           static_cast<GLsizei>(cubeIndices.size()),
-                           GL_UNSIGNED_INT, nullptr);
-        }
+        drawScene();
 
         profiler.pop();   // main pass
         profiler.pop();   // frame
@@ -420,7 +457,10 @@ int main() {
 
         if (gDumpTimings) {
             gDumpTimings = false;
-            std::printf("\n--- gpu breakdown ---\n");
+            std::printf("\n--- gpu breakdown (%s, %zu cubes, %zu draws) ---\n",
+                        gInstanced ? "instanced" : "naive",
+                        models.size(),
+                        gInstanced ? size_t{2} : models.size() * 2);
             for (const GpuProfiler::Result& r : profiler.results()) {
                 std::printf("%*s%-14s %7.3f ms gpu   %7.3f ms cpu\n",
                             r.depth * 2, "", r.name, r.gpuMs, r.cpuMs);
@@ -447,9 +487,11 @@ int main() {
             char title[256];
             std::snprintf(title, sizeof(title),
                           "frametime - cpu %.2f ms - gpu %.2f ms (shadow %.2f / main %.2f) - "
-                          "%zu draws - PCF %s [F1] - debug %s [F2] - dump [F3]",
+                          "%zu cubes, %zu draws - %s [F4] - PCF %s [F1] - debug %s [F2] - dump [F3]",
                           msPerFrame, gpuMs, shadowMs, mainMs,
-                          models.size() * 2,
+                          models.size(),
+                          gInstanced ? size_t{2} : models.size() * 2,
+                          gInstanced ? "INSTANCED" : "naive",
                           gShadowPCF ? "on" : "off",
                           gShadowDebug ? "on" : "off");
             glfwSetWindowTitle(window, title);
@@ -461,6 +503,7 @@ int main() {
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     glDeleteBuffers(1, &ebo);
+    glDeleteBuffers(1, &instanceVbo);
 
     glfwDestroyWindow(window);
     glfwTerminate();

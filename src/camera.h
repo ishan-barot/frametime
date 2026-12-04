@@ -18,15 +18,16 @@ public:
     glm::vec3 forward() const;
 
 private:
-    glm::vec3 position_{0.0f, 4.0f, 14.0f};
+    // starts back and above the grid so the whole scene is in frame
+    glm::vec3 position_{0.0f, 70.0f, 170.0f};
 
     // yaw starts at -90 so the camera looks down -z, which is the direction
     // opengl treats as "into the screen"
     float yawDegrees_   = -90.0f;
-    float pitchDegrees_ = -10.0f;
+    float pitchDegrees_ = -22.0f;
 
     float fovDegrees_   = 60.0f;
-    float metresPerSec_ = 8.0f;
+    float metresPerSec_ = 30.0f;
 
     bool   looking_ = false;
     double lastX_   = 0.0;
