@@ -12,6 +12,7 @@ find_package(glm   CONFIG REQUIRED)
 add_executable(frametime
   src/main.cpp
   src/shader.cpp
+  src/camera.cpp
 )
 
 target_include_directories(frametime PRIVATE src)
@@ -33,7 +34,6 @@ else()
   target_compile_options(frametime PRIVATE -Wall -Wextra)
 endif()
 
-# still copy them next to the exe so the build is runnable on its own later
 add_custom_command(TARGET frametime POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
     ${CMAKE_SOURCE_DIR}/shaders $<TARGET_FILE_DIR:frametime>/shaders)

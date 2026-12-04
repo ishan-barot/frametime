@@ -1,21 +1,22 @@
-// frametime - M1: indexed geometry, hot reloading shaders
-// esc quits. edit anything in shaders/ and save, the window updates in place
+// frametime - M2: perspective camera, transforms, a grid of cubes
+// right mouse to look, wasd to move, q/e down and up, shift to sprint, esc quits
 
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
 
 #include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <vector>
 
+#include "camera.h"
 #include "shader.h"
 
-// cmake hands us the absolute path to the repo's shaders folder. we watch the
-// originals rather than the copies next to the exe, otherwise saving in the
-// editor would do nothing until the next build
 #ifndef FRAMETIME_SHADER_DIR
 #define FRAMETIME_SHADER_DIR "shaders"
 #endif
@@ -25,8 +26,14 @@ namespace {
 constexpr int kInitialWidth  = 1280;
 constexpr int kInitialHeight = 720;
 
+// bump this to make the scene heavier. 32 gives 1024 cubes, which is already
+// enough for the draw call cost to show up in the frame time
+constexpr int   kGridSide    = 32;
+constexpr float kGridSpacing = 2.2f;
+
 struct Vertex {
     glm::vec3 position;
+    glm::vec3 normal;
     glm::vec3 colour;
 };
 
@@ -34,12 +41,10 @@ void glfwErrorCallback(int code, const char* description) {
     std::fprintf(stderr, "[glfw] error %d: %s\n", code, description);
 }
 
-// the driver calls this whenever it has something to say. way better than
-// sprinkling glGetError everywhere
 void APIENTRY glDebugCallback(GLenum source, GLenum type, GLuint id,
                               GLenum severity, GLsizei /*length*/,
                               const GLchar* message, const void* /*userParam*/) {
-    if (id == 131185) return; // nvidia buffer-memory chatter, not a problem
+    if (id == 131185) return; // nvidia buffer-memory chatter
 
     const char* sourceStr = "other";
     switch (source) {
@@ -75,13 +80,44 @@ void APIENTRY glDebugCallback(GLenum source, GLenum type, GLuint id,
 }
 
 void framebufferSizeCallback(GLFWwindow* /*window*/, int width, int height) {
-    if (height < 1) height = 1; // minimising sends 0 and wrecks the aspect later
+    if (height < 1) height = 1;
     glViewport(0, 0, width, height);
 }
 
 void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
     if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
         glfwSetWindowShouldClose(window, GLFW_TRUE);
+    }
+}
+
+// a unit cube as 24 vertices, not 8. each corner appears three times because
+// the three faces meeting there need three different normals. you cannot
+// share a vertex between faces that point different ways
+void buildCube(std::vector<Vertex>& vertices, std::vector<GLuint>& indices) {
+    struct Face {
+        glm::vec3 normal;
+        glm::vec3 corners[4];
+        glm::vec3 colour;
+    };
+
+    const Face faces[6] = {
+        {{ 0,  0,  1}, {{-0.5f,-0.5f, 0.5f},{ 0.5f,-0.5f, 0.5f},{ 0.5f, 0.5f, 0.5f},{-0.5f, 0.5f, 0.5f}}, {0.86f, 0.36f, 0.40f}},
+        {{ 0,  0, -1}, {{ 0.5f,-0.5f,-0.5f},{-0.5f,-0.5f,-0.5f},{-0.5f, 0.5f,-0.5f},{ 0.5f, 0.5f,-0.5f}}, {0.36f, 0.72f, 0.58f}},
+        {{ 1,  0,  0}, {{ 0.5f,-0.5f, 0.5f},{ 0.5f,-0.5f,-0.5f},{ 0.5f, 0.5f,-0.5f},{ 0.5f, 0.5f, 0.5f}}, {0.40f, 0.58f, 0.92f}},
+        {{-1,  0,  0}, {{-0.5f,-0.5f,-0.5f},{-0.5f,-0.5f, 0.5f},{-0.5f, 0.5f, 0.5f},{-0.5f, 0.5f,-0.5f}}, {0.92f, 0.78f, 0.38f}},
+        {{ 0,  1,  0}, {{-0.5f, 0.5f, 0.5f},{ 0.5f, 0.5f, 0.5f},{ 0.5f, 0.5f,-0.5f},{-0.5f, 0.5f,-0.5f}}, {0.78f, 0.56f, 0.90f}},
+        {{ 0, -1,  0}, {{-0.5f,-0.5f,-0.5f},{ 0.5f,-0.5f,-0.5f},{ 0.5f,-0.5f, 0.5f},{-0.5f,-0.5f, 0.5f}}, {0.55f, 0.60f, 0.68f}},
+    };
+
+    for (const Face& face : faces) {
+        const GLuint base = static_cast<GLuint>(vertices.size());
+        for (const glm::vec3& corner : face.corners) {
+            vertices.push_back({corner, face.normal, face.colour});
+        }
+        // two triangles per face, wound counter clockwise when seen from
+        // outside, which is what GL_CCW front facing expects
+        indices.insert(indices.end(), {base, base + 1, base + 2,
+                                       base + 2, base + 3, base});
     }
 }
 
@@ -110,7 +146,7 @@ int main() {
     }
 
     glfwMakeContextCurrent(window);
-    glfwSwapInterval(0); // vsync off, or every frame reads as 16.6ms forever
+    glfwSwapInterval(0);
 
     if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress))) {
         std::fprintf(stderr, "glad failed to load gl functions\n");
@@ -121,17 +157,15 @@ int main() {
 
     std::printf("renderer: %s\n", glGetString(GL_RENDERER));
     std::printf("version:  %s\n", glGetString(GL_VERSION));
-    std::printf("glsl:     %s\n", glGetString(GL_SHADING_LANGUAGE_VERSION));
 
     GLint contextFlags = 0;
     glGetIntegerv(GL_CONTEXT_FLAGS, &contextFlags);
     if (contextFlags & GL_CONTEXT_FLAG_DEBUG_BIT) {
         glEnable(GL_DEBUG_OUTPUT);
-        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS); // so the callstack points at your bug
+        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
         glDebugMessageCallback(glDebugCallback, nullptr);
         glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE,
                               0, nullptr, GL_TRUE);
-        std::printf("debug output: on\n");
     }
 
     glfwSetFramebufferSizeCallback(window, framebufferSizeCallback);
@@ -142,55 +176,85 @@ int main() {
     glViewport(0, 0, width, height);
 
     glEnable(GL_FRAMEBUFFER_SRGB);
+
+    // depth test: without this, whichever triangle was drawn last wins and
+    // cubes behind others punch through them
     glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+
+    // back faces are inside the cube and can never be seen, so skip them.
+    // roughly half the triangles in the scene disappear for free
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+
     glClearColor(0.07f, 0.08f, 0.10f, 1.0f);
 
     // ---- geometry -------------------------------------------------------
-    // a quad as two triangles. four verts and six indices instead of six
-    // verts: the whole reason an index buffer exists, and the saving gets
-    // dramatic once meshes are real
-    const Vertex vertices[] = {
-        {{-0.5f, -0.5f, 0.0f}, {0.90f, 0.30f, 0.35f}}, // bottom left
-        {{ 0.5f, -0.5f, 0.0f}, {0.30f, 0.75f, 0.55f}}, // bottom right
-        {{ 0.5f,  0.5f, 0.0f}, {0.35f, 0.55f, 0.95f}}, // top right
-        {{-0.5f,  0.5f, 0.0f}, {0.95f, 0.80f, 0.30f}}, // top left
-    };
-    const GLuint indices[] = {0, 1, 2, 2, 3, 0};
+    std::vector<Vertex> cubeVertices;
+    std::vector<GLuint> cubeIndices;
+    buildCube(cubeVertices, cubeIndices);
 
-    // gl 4.5 direct state access: create and fill objects by name instead of
-    // binding them to a global slot first. less state to get wrong, and it
-    // reads like normal code
     GLuint vao = 0, vbo = 0, ebo = 0;
     glCreateVertexArrays(1, &vao);
     glCreateBuffers(1, &vbo);
     glCreateBuffers(1, &ebo);
 
-    // storage, not data: this geometry never changes, so tell the driver that
-    glNamedBufferStorage(vbo, sizeof(vertices), vertices, 0);
-    glNamedBufferStorage(ebo, sizeof(indices), indices, 0);
+    glNamedBufferStorage(vbo,
+        static_cast<GLsizeiptr>(cubeVertices.size() * sizeof(Vertex)),
+        cubeVertices.data(), 0);
+    glNamedBufferStorage(ebo,
+        static_cast<GLsizeiptr>(cubeIndices.size() * sizeof(GLuint)),
+        cubeIndices.data(), 0);
 
     glVertexArrayVertexBuffer(vao, 0, vbo, 0, sizeof(Vertex));
     glVertexArrayElementBuffer(vao, ebo);
 
-    // attribute 0 is position, attribute 1 is colour. the location numbers
-    // here have to match the layout qualifiers in basic.vert
-    glEnableVertexArrayAttrib(vao, 0);
-    glVertexArrayAttribFormat(vao, 0, 3, GL_FLOAT, GL_FALSE, offsetof(Vertex, position));
-    glVertexArrayAttribBinding(vao, 0, 0);
+    const struct { GLuint index; size_t offset; } attributes[] = {
+        {0, offsetof(Vertex, position)},
+        {1, offsetof(Vertex, normal)},
+        {2, offsetof(Vertex, colour)},
+    };
+    for (const auto& attribute : attributes) {
+        glEnableVertexArrayAttrib(vao, attribute.index);
+        glVertexArrayAttribFormat(vao, attribute.index, 3, GL_FLOAT, GL_FALSE,
+                                  static_cast<GLuint>(attribute.offset));
+        glVertexArrayAttribBinding(vao, attribute.index, 0);
+    }
 
-    glEnableVertexArrayAttrib(vao, 1);
-    glVertexArrayAttribFormat(vao, 1, 3, GL_FLOAT, GL_FALSE, offsetof(Vertex, colour));
-    glVertexArrayAttribBinding(vao, 1, 0);
+    // ---- scene ----------------------------------------------------------
+    // one model matrix per cube, built once. right now every cube costs its
+    // own draw call, which is deliberate: this is the baseline number that
+    // instancing in M6 has to beat
+    std::vector<glm::mat4> models;
+    models.reserve(static_cast<size_t>(kGridSide) * kGridSide);
+
+    const float half = (kGridSide - 1) * kGridSpacing * 0.5f;
+    for (int z = 0; z < kGridSide; ++z) {
+        for (int x = 0; x < kGridSide; ++x) {
+            const float fx = x * kGridSpacing - half;
+            const float fz = z * kGridSpacing - half;
+
+            // a gentle height wave so the grid has some shape to look at
+            const float fy = std::sin(fx * 0.18f) * std::cos(fz * 0.18f) * 1.5f;
+
+            models.push_back(glm::translate(glm::mat4(1.0f), {fx, fy, fz}));
+        }
+    }
+    std::printf("scene: %zu cubes, %zu draw calls per frame\n",
+                models.size(), models.size());
 
     // ---- shaders --------------------------------------------------------
     const std::filesystem::path shaderDir(FRAMETIME_SHADER_DIR);
     Shader basic(shaderDir / "basic.vert", shaderDir / "basic.frag");
     if (!basic.valid()) {
-        std::fprintf(stderr, "shaders failed to build at startup, nothing to draw\n");
+        std::fprintf(stderr, "shaders failed to build at startup\n");
         glfwDestroyWindow(window);
         glfwTerminate();
         return EXIT_FAILURE;
     }
+
+    Camera camera;
 
     double lastTime      = glfwGetTime();
     double titleCooldown = 0.0;
@@ -203,13 +267,25 @@ int main() {
 
         glfwPollEvents();
         basic.reloadIfChanged(now);
+        camera.update(window, static_cast<float>(deltaSeconds));
+
+        glfwGetFramebufferSize(window, &width, &height);
+        const float aspect = static_cast<float>(width) /
+                             static_cast<float>(height > 0 ? height : 1);
 
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         basic.use();
-        basic.setFloat("uTime", static_cast<float>(now));
+        basic.setMat4("uView", camera.view());
+        basic.setMat4("uProjection", camera.projection(aspect));
+
         glBindVertexArray(vao);
-        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
+        for (const glm::mat4& model : models) {
+            basic.setMat4("uModel", model);
+            glDrawElements(GL_TRIANGLES,
+                           static_cast<GLsizei>(cubeIndices.size()),
+                           GL_UNSIGNED_INT, nullptr);
+        }
 
         glfwSwapBuffers(window);
 
@@ -217,9 +293,11 @@ int main() {
         titleCooldown += deltaSeconds;
         if (titleCooldown >= 0.5) {
             const double msPerFrame = (titleCooldown * 1000.0) / framesThisSec;
-            char title[128];
-            std::snprintf(title, sizeof(title), "frametime - %.2f ms (%.0f fps)",
-                          msPerFrame, framesThisSec / titleCooldown);
+            char title[160];
+            std::snprintf(title, sizeof(title),
+                          "frametime - %.2f ms (%.0f fps) - %zu cubes, %zu draws",
+                          msPerFrame, framesThisSec / titleCooldown,
+                          models.size(), models.size());
             glfwSetWindowTitle(window, title);
             titleCooldown = 0.0;
             framesThisSec = 0;
