@@ -15,6 +15,7 @@ add_executable(frametime
   src/camera.cpp
   src/shadowmap.cpp
   src/gpuprofiler.cpp
+  src/frustum.cpp
 )
 
 target_include_directories(frametime PRIVATE src)

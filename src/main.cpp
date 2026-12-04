@@ -1,5 +1,5 @@
-// frametime - M6: gpu instancing. F4 flips between one draw call per cube and
-// one draw call for all of them, so the cost shows up live in the profiler
+// frametime - M7: cpu frustum culling. F5 toggles it. the shadow pass is
+// deliberately never culled: an object behind you can still cast into view
 // right mouse to look, wasd to move, q/e down and up, shift to sprint, esc quits
 
 #include <glad/glad.h>
@@ -11,12 +11,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <vector>
 
 #include "camera.h"
 #include "shader.h"
+#include "frustum.h"
 #include "gpuprofiler.h"
 #include "shadowmap.h"
 
@@ -98,6 +100,7 @@ bool gShadowPCF   = true;
 bool gShadowDebug = false;
 bool gDumpTimings = false;
 bool gInstanced   = true;
+bool gCulling     = true;
 
 void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
     if (action != GLFW_PRESS) return;
@@ -107,6 +110,7 @@ void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int 
     if (key == GLFW_KEY_F2)     gShadowDebug = !gShadowDebug;
     if (key == GLFW_KEY_F3)     gDumpTimings = true;
     if (key == GLFW_KEY_F4)     gInstanced   = !gInstanced;
+    if (key == GLFW_KEY_F5)     gCulling     = !gCulling;
 }
 
 // a unit cube as 24 vertices, not 8. each corner appears three times because
@@ -266,15 +270,19 @@ int main() {
 
     // ---- instance buffer ------------------------------------------------
     // filled further down once the model matrices exist
-    GLuint instanceVbo = 0;
+    GLuint instanceVbo = 0;   // every cube, never changes
+    GLuint visibleVbo  = 0;   // just the ones that survive culling, rewritten per frame
     glCreateBuffers(1, &instanceVbo);
+    glCreateBuffers(1, &visibleVbo);
 
     // ---- scene ----------------------------------------------------------
     // one model matrix per cube, built once. right now every cube costs its
     // own draw call, which is deliberate: this is the baseline number that
     // instancing in M6 has to beat
     std::vector<glm::mat4> models;
+    std::vector<glm::vec3> centres;   // world position of each cube, for culling
     models.reserve(static_cast<size_t>(kGridSide) * kGridSide);
+    centres.reserve(static_cast<size_t>(kGridSide) * kGridSide);
 
     const float half = (kGridSide - 1) * kGridSpacing * 0.5f;
     for (int z = 0; z < kGridSide; ++z) {
@@ -286,6 +294,7 @@ int main() {
             const float fy = std::sin(fx * 0.18f) * std::cos(fz * 0.18f) * 1.5f;
 
             models.push_back(glm::translate(glm::mat4(1.0f), {fx, fy, fz}));
+            centres.push_back({fx, fy, fz});
         }
     }
     std::printf("scene: %zu cubes\n", models.size());
@@ -298,6 +307,11 @@ int main() {
 
     // binding point 1 carries per-instance data. the divisor is what makes it
     // advance once per instance rather than once per vertex
+    // same size, but writable: the visible set is rebuilt every frame
+    glNamedBufferStorage(visibleVbo,
+        static_cast<GLsizeiptr>(models.size() * sizeof(glm::mat4)),
+        nullptr, GL_DYNAMIC_STORAGE_BIT);
+
     glVertexArrayVertexBuffer(vao, 1, instanceVbo, 0, sizeof(glm::mat4));
     glVertexArrayBindingDivisor(vao, 1, 1);
 
@@ -345,18 +359,27 @@ int main() {
     // both paths run the same shader against the same buffers. the only
     // difference is how many draw calls it takes, which keeps the comparison
     // honest: no extra vertex work, no different shader, just submission cost
-    const auto drawScene = [&]() {
+    const auto drawScene = [&](GLsizei count) {
+        if (count <= 0) return;
         if (gInstanced) {
             glDrawElementsInstanced(GL_TRIANGLES, indexCount,
-                                    GL_UNSIGNED_INT, nullptr, instanceCount);
+                                    GL_UNSIGNED_INT, nullptr, count);
         } else {
-            for (GLsizei i = 0; i < instanceCount; ++i) {
+            for (GLsizei i = 0; i < count; ++i) {
                 glDrawElementsInstancedBaseInstance(
                     GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr,
                     1, static_cast<GLuint>(i));
             }
         }
     };
+
+    Frustum frustum;
+    std::vector<glm::mat4> visible;
+    visible.reserve(models.size());
+    GLsizei visibleCount = instanceCount;
+
+    // cubes are unit sized, so half an edge in every direction
+    const glm::vec3 cubeHalfExtent{0.5f, 0.5f, 0.5f};
 
     double lastTime      = glfwGetTime();
     double titleCooldown = 0.0;
@@ -396,14 +419,41 @@ int main() {
         profiler.beginFrame();
         profiler.push("frame");
 
+        // ---- cull against the camera, for the main pass only -------------
+        profiler.push("cull");
+        if (gCulling) {
+            frustum.extract(camera.projection(aspect) * camera.view());
+
+            visible.clear();
+            for (size_t i = 0; i < models.size(); ++i) {
+                if (frustum.intersectsAABB(centres[i], cubeHalfExtent)) {
+                    visible.push_back(models[i]);
+                }
+            }
+            visibleCount = static_cast<GLsizei>(visible.size());
+
+            if (visibleCount > 0) {
+                glNamedBufferSubData(visibleVbo, 0,
+                    static_cast<GLsizeiptr>(visible.size() * sizeof(glm::mat4)),
+                    visible.data());
+            }
+        } else {
+            visibleCount = instanceCount;
+        }
+        profiler.pop();
+
         // ---- pass 1: depth from the sun's point of view -----------------
         profiler.push("shadow pass");
         shadowMap.beginPass();
         depth.use();
         depth.setMat4("uLightSpace", lightSpace);
 
+        // the shadow pass always draws everything. culling it against the
+        // camera would delete shadows cast by objects behind you, which is
+        // the classic way this optimisation goes wrong
+        glVertexArrayVertexBuffer(vao, 1, instanceVbo, 0, sizeof(glm::mat4));
         glBindVertexArray(vao);
-        drawScene();
+        drawScene(instanceCount);
         shadowMap.endPass(width, height);
         profiler.pop();
 
@@ -448,8 +498,10 @@ int main() {
             basic.setFloat(name, pointLights[i].radius);
         }
 
+        glVertexArrayVertexBuffer(vao, 1,
+            gCulling ? visibleVbo : instanceVbo, 0, sizeof(glm::mat4));
         glBindVertexArray(vao);
-        drawScene();
+        drawScene(visibleCount);
 
         profiler.pop();   // main pass
         profiler.pop();   // frame
@@ -457,10 +509,10 @@ int main() {
 
         if (gDumpTimings) {
             gDumpTimings = false;
-            std::printf("\n--- gpu breakdown (%s, %zu cubes, %zu draws) ---\n",
+            std::printf("\n--- gpu breakdown (%s, cull %s, %zu/%zu drawn) ---\n",
                         gInstanced ? "instanced" : "naive",
-                        models.size(),
-                        gInstanced ? size_t{2} : models.size() * 2);
+                        gCulling ? "on" : "off",
+                        static_cast<size_t>(visibleCount), models.size());
             for (const GpuProfiler::Result& r : profiler.results()) {
                 std::printf("%*s%-14s %7.3f ms gpu   %7.3f ms cpu\n",
                             r.depth * 2, "", r.name, r.gpuMs, r.cpuMs);
@@ -474,24 +526,24 @@ int main() {
         if (titleCooldown >= 0.5) {
             const double msPerFrame = (titleCooldown * 1000.0) / framesThisSec;
 
-            double shadowMs = 0.0, mainMs = 0.0, gpuMs = 0.0;
+            // match on the zone name rather than guessing from the first
+            // letter, which broke the moment a third zone showed up
+            double gpuMs = 0.0, cullMs = 0.0, shadowMs = 0.0, mainMs = 0.0;
             for (const GpuProfiler::Result& r : profiler.results()) {
-                if (r.depth != 0) {
-                    if (r.name[0] == 's') shadowMs = r.gpuMs;
-                    else                  mainMs   = r.gpuMs;
-                } else {
-                    gpuMs = r.gpuMs;
-                }
+                if      (std::strcmp(r.name, "frame")       == 0) gpuMs    = r.gpuMs;
+                else if (std::strcmp(r.name, "cull")        == 0) cullMs   = r.cpuMs;
+                else if (std::strcmp(r.name, "shadow pass") == 0) shadowMs = r.gpuMs;
+                else if (std::strcmp(r.name, "main pass")   == 0) mainMs   = r.gpuMs;
             }
 
             char title[256];
             std::snprintf(title, sizeof(title),
-                          "frametime - cpu %.2f ms - gpu %.2f ms (shadow %.2f / main %.2f) - "
-                          "%zu cubes, %zu draws - %s [F4] - PCF %s [F1] - debug %s [F2] - dump [F3]",
-                          msPerFrame, gpuMs, shadowMs, mainMs,
-                          models.size(),
-                          gInstanced ? size_t{2} : models.size() * 2,
+                          "frametime - cpu %.2f ms - gpu %.2f ms (shadow %.2f / main %.2f) - cull %.2f ms cpu - "
+                          "%zu/%zu visible - %s [F4] - cull %s [F5] - PCF %s [F1] - debug %s [F2] - dump [F3]",
+                          msPerFrame, gpuMs, shadowMs, mainMs, cullMs,
+                          static_cast<size_t>(visibleCount), models.size(),
                           gInstanced ? "INSTANCED" : "naive",
+                          gCulling ? "on" : "off",
                           gShadowPCF ? "on" : "off",
                           gShadowDebug ? "on" : "off");
             glfwSetWindowTitle(window, title);
@@ -504,6 +556,7 @@ int main() {
     glDeleteBuffers(1, &vbo);
     glDeleteBuffers(1, &ebo);
     glDeleteBuffers(1, &instanceVbo);
+    glDeleteBuffers(1, &visibleVbo);
 
     glfwDestroyWindow(window);
     glfwTerminate();
