@@ -1,5 +1,11 @@
-// frametime - M7: cpu frustum culling. F5 toggles it. the shadow pass is
-// deliberately never culled: an object behind you can still cast into view
+// frametime - M9: deterministic benchmark harness.
+//
+//   frametime.exe                                  interactive
+//   frametime.exe --bench --label=instanced        scripted run, writes csv
+//   frametime.exe --bench --instanced=0 --label=naive
+//
+// in bench mode the camera follows a fixed path at a fixed timestep, so two
+// runs with the same flags see exactly the same frames
 // right mouse to look, wasd to move, q/e down and up, shift to sprint, esc quits
 
 #include <glad/glad.h>
@@ -18,6 +24,7 @@
 
 #include "camera.h"
 #include "shader.h"
+#include "benchmark.h"
 #include "frustum.h"
 #include "gpuprofiler.h"
 #include "shadowmap.h"
@@ -163,7 +170,14 @@ const glm::vec3 kPointLightColours[kPointLightCount] = {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const BenchConfig benchConfig = parseBenchArgs(argc, argv);
+    if (benchConfig.enabled) {
+        gInstanced   = benchConfig.instanced;
+        gCulling     = benchConfig.culling;
+        gShadowPCF   = benchConfig.pcf;
+    }
+
     glfwSetErrorCallback(glfwErrorCallback);
 
     if (!glfwInit()) {
@@ -347,6 +361,16 @@ int main() {
     Camera camera;
     GpuProfiler profiler;
 
+    Benchmark benchmark(benchConfig, sceneCentre, sceneRadius);
+    if (benchmark.enabled()) {
+        // raw samples, not smoothed: percentiles over a filtered signal would
+        // describe the filter rather than the renderer
+        profiler.setSmoothing(1.0f);
+        std::printf("bench: %d frames after %d warmup, instanced=%d cull=%d pcf=%d\n",
+                    benchConfig.frames, benchConfig.warmup,
+                    benchConfig.instanced, benchConfig.culling, benchConfig.pcf);
+    }
+
     PointLight pointLights[kPointLightCount];
     for (int i = 0; i < kPointLightCount; ++i) {
         pointLights[i].colour = kPointLightColours[i];
@@ -391,9 +415,16 @@ int main() {
         lastTime = now;
 
         glfwPollEvents();
-        basic.reloadIfChanged(now);
-        depth.reloadIfChanged(now);
-        camera.update(window, static_cast<float>(deltaSeconds));
+
+        if (benchmark.enabled()) {
+            // no shader reload, no mouse, no wall clock. the only input is
+            // the frame number
+            benchmark.driveCamera(camera);
+        } else {
+            basic.reloadIfChanged(now);
+            depth.reloadIfChanged(now);
+            camera.update(window, static_cast<float>(deltaSeconds));
+        }
 
         glfwGetFramebufferSize(window, &width, &height);
         const float aspect = static_cast<float>(width) /
@@ -506,6 +537,26 @@ int main() {
         profiler.pop();   // main pass
         profiler.pop();   // frame
         profiler.endFrame();
+
+        if (benchmark.enabled()) {
+            BenchSample sample;
+            sample.cpuMs   = deltaSeconds * 1000.0;
+            sample.visible = static_cast<int>(visibleCount);
+            sample.draws   = gInstanced ? 2 : static_cast<int>(instanceCount) * 2;
+
+            for (const GpuProfiler::Result& r : profiler.results()) {
+                if      (std::strcmp(r.name, "frame")       == 0) sample.gpuFrameMs  = r.gpuMs;
+                else if (std::strcmp(r.name, "cull")        == 0) sample.cullCpuMs   = r.cpuMs;
+                else if (std::strcmp(r.name, "shadow pass") == 0) sample.shadowGpuMs = r.gpuMs;
+                else if (std::strcmp(r.name, "main pass")   == 0) sample.mainGpuMs   = r.gpuMs;
+            }
+
+            benchmark.record(sample);
+            if (benchmark.finished()) {
+                benchmark.finish();
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+        }
 
         if (gDumpTimings) {
             gDumpTimings = false;

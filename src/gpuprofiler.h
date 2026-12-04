@@ -16,7 +16,7 @@ class GpuProfiler {
 public:
     static constexpr int   kFrameLag     = 3;
     static constexpr int   kMaxZones     = 32;
-    static constexpr float kSmoothing    = 0.1f; // exponential moving average
+    static constexpr float kDefaultSmoothing = 0.1f; // exponential moving average
 
     struct Result {
         const char* name  = nullptr;
@@ -37,6 +37,11 @@ public:
     void endFrame();
 
     const std::vector<Result>& results() const { return results_; }
+
+    // 1.0 means no smoothing at all: every sample is the raw frame. the
+    // benchmark needs that, because percentiles over a smoothed signal
+    // describe the filter, not the renderer
+    void setSmoothing(float alpha) { smoothing_ = alpha; }
     bool resultsReady() const { return !results_.empty(); }
 
 private:
@@ -65,5 +70,6 @@ private:
     std::vector<int> openZones_;   // indices into the current slot
     std::vector<Result> results_;
 
-    int frame_ = 0;
+    int   frame_     = 0;
+    float smoothing_ = kDefaultSmoothing;
 };

@@ -91,6 +91,16 @@ void Camera::update(GLFWwindow* window, float deltaSeconds) {
     }
 }
 
+void Camera::lookFrom(const glm::vec3& position, const glm::vec3& target) {
+    position_ = position;
+
+    const glm::vec3 direction = glm::normalize(target - position);
+
+    // the inverse of how forward() builds the direction from the angles
+    yawDegrees_   = glm::degrees(std::atan2(direction.z, direction.x));
+    pitchDegrees_ = glm::degrees(std::asin(std::clamp(direction.y, -1.0f, 1.0f)));
+}
+
 glm::mat4 Camera::view() const {
     return glm::lookAt(position_, position_ + forward(), kWorldUp);
 }

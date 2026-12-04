@@ -117,7 +117,7 @@ void GpuProfiler::collect(FrameSlot& slot) {
 
     for (size_t i = 0; i < fresh.size(); ++i) {
         if (results_[i].name != fresh[i].name) { results_ = fresh; return; }
-        results_[i].gpuMs += (fresh[i].gpuMs - results_[i].gpuMs) * kSmoothing;
-        results_[i].cpuMs += (fresh[i].cpuMs - results_[i].cpuMs) * kSmoothing;
+        results_[i].gpuMs += (fresh[i].gpuMs - results_[i].gpuMs) * smoothing_;
+        results_[i].cpuMs += (fresh[i].cpuMs - results_[i].cpuMs) * smoothing_;
     }
 }

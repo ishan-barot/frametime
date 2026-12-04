@@ -15,6 +15,10 @@ public:
     glm::mat4 projection(float aspectRatio) const;
 
     glm::vec3 position() const { return position_; }
+
+    // used by the benchmark to put the camera on a fixed path. the yaw and
+    // pitch are derived so the camera looks straight at the target
+    void lookFrom(const glm::vec3& position, const glm::vec3& target);
     glm::vec3 forward() const;
 
 private:
