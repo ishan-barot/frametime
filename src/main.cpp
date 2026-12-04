@@ -1,4 +1,4 @@
-// frametime - M2: perspective camera, transforms, a grid of cubes
+// frametime - M3: blinn-phong lighting, one sun plus four moving point lights
 // right mouse to look, wasd to move, q/e down and up, shift to sprint, esc quits
 
 #include <glad/glad.h>
@@ -120,6 +120,23 @@ void buildCube(std::vector<Vertex>& vertices, std::vector<GLuint>& indices) {
                                        base + 2, base + 3, base});
     }
 }
+
+// a point light that orbits the grid so you can watch the shading change.
+// four of them is enough to see the cost of per-light work in the frame time
+struct PointLight {
+    glm::vec3 position;
+    glm::vec3 colour;
+    float     radius;
+};
+
+constexpr int kPointLightCount = 4;
+
+const glm::vec3 kPointLightColours[kPointLightCount] = {
+    {1.00f, 0.42f, 0.28f},
+    {0.30f, 0.65f, 1.00f},
+    {0.45f, 1.00f, 0.55f},
+    {1.00f, 0.85f, 0.35f},
+};
 
 } // namespace
 
@@ -256,6 +273,12 @@ int main() {
 
     Camera camera;
 
+    PointLight pointLights[kPointLightCount];
+    for (int i = 0; i < kPointLightCount; ++i) {
+        pointLights[i].colour = kPointLightColours[i];
+        pointLights[i].radius = 26.0f;
+    }
+
     double lastTime      = glfwGetTime();
     double titleCooldown = 0.0;
     int    framesThisSec = 0;
@@ -275,9 +298,46 @@ int main() {
 
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
+        // walk the lights around the grid. radius differs per light so they
+        // drift apart instead of orbiting in lockstep
+        const float t = static_cast<float>(now);
+        for (int i = 0; i < kPointLightCount; ++i) {
+            const float phase  = t * 0.45f + i * 1.57f;
+            const float orbit  = 16.0f + i * 6.0f;
+            pointLights[i].position = {
+                std::cos(phase) * orbit,
+                5.0f + std::sin(t * 0.8f + i) * 2.5f,
+                std::sin(phase) * orbit,
+            };
+        }
+
         basic.use();
         basic.setMat4("uView", camera.view());
         basic.setMat4("uProjection", camera.projection(aspect));
+
+        // the eye position is what makes specular highlights move with you
+        basic.setVec3("uViewPos", camera.position());
+
+        basic.setVec3("uSunDirection", glm::normalize(glm::vec3{0.35f, 0.85f, 0.4f}));
+        basic.setVec3("uSunColour", {0.95f, 0.92f, 0.85f});
+        basic.setVec3("uAmbient", {0.08f, 0.09f, 0.12f});
+
+        basic.setFloat("uShininess", 48.0f);
+        basic.setFloat("uSpecularStrength", 0.5f);
+
+        basic.setInt("uPointLightCount", kPointLightCount);
+        for (int i = 0; i < kPointLightCount; ++i) {
+            // uniform array members are addressed by their full name, so we
+            // build the string each frame. fine at this count; cache the
+            // locations once it grows
+            char name[64];
+            std::snprintf(name, sizeof(name), "uPointLights[%d].position", i);
+            basic.setVec3(name, pointLights[i].position);
+            std::snprintf(name, sizeof(name), "uPointLights[%d].colour", i);
+            basic.setVec3(name, pointLights[i].colour);
+            std::snprintf(name, sizeof(name), "uPointLights[%d].radius", i);
+            basic.setFloat(name, pointLights[i].radius);
+        }
 
         glBindVertexArray(vao);
         for (const glm::mat4& model : models) {
