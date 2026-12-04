@@ -3,6 +3,12 @@
 #include <glad/glad.h>
 #include <glm/glm.hpp>
 
+// which texture unit the shadow map lives on during the main pass. unit 0 is
+// deliberately left alone: nvidia's debug output complains loudly whenever a
+// sampler points at an empty unit 0, and keeping it out of the picture is
+// simpler than filtering the noise
+constexpr GLuint kShadowTextureUnit = 1;
+
 // a depth-only render target for one directional light.
 //
 // the idea: draw the scene once from the light's point of view and keep only

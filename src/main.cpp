@@ -1,5 +1,5 @@
-// frametime - M4: shadow mapping. two passes: depth from the sun, then the
-// main pass which looks up that depth to decide what is in shadow
+// frametime - M5: per-pass gpu timing with timestamp queries. F3 dumps the
+// current breakdown to the console
 // right mouse to look, wasd to move, q/e down and up, shift to sprint, esc quits
 
 #include <glad/glad.h>
@@ -17,6 +17,7 @@
 
 #include "camera.h"
 #include "shader.h"
+#include "gpuprofiler.h"
 #include "shadowmap.h"
 
 #ifndef FRAMETIME_SHADER_DIR
@@ -46,7 +47,10 @@ void glfwErrorCallback(int code, const char* description) {
 void APIENTRY glDebugCallback(GLenum source, GLenum type, GLuint id,
                               GLenum severity, GLsizei /*length*/,
                               const GLchar* message, const void* /*userParam*/) {
-    if (id == 131185) return; // nvidia buffer-memory chatter
+    // nvidia chatter that says nothing about correctness:
+    //   131185 buffer memory placement
+    //   131204 a sampler uniform pointing at a texture unit we are not using
+    if (id == 131185 || id == 131204) return;
 
     const char* sourceStr = "other";
     switch (source) {
@@ -90,6 +94,7 @@ void framebufferSizeCallback(GLFWwindow* /*window*/, int width, int height) {
 // bar without rebuilding
 bool gShadowPCF   = true;
 bool gShadowDebug = false;
+bool gDumpTimings = false;
 
 void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
     if (action != GLFW_PRESS) return;
@@ -97,6 +102,7 @@ void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int 
     if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(window, GLFW_TRUE);
     if (key == GLFW_KEY_F1)     gShadowPCF   = !gShadowPCF;
     if (key == GLFW_KEY_F2)     gShadowDebug = !gShadowDebug;
+    if (key == GLFW_KEY_F3)     gDumpTimings = true;
 }
 
 // a unit cube as 24 vertices, not 8. each corner appears three times because
@@ -192,6 +198,12 @@ int main() {
         glDebugMessageCallback(glDebugCallback, nullptr);
         glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE,
                               0, nullptr, GL_TRUE);
+
+        // notification level is driver commentary, not problems. errors,
+        // warnings, and anything the spec calls undefined still come through
+        glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE,
+                              GL_DEBUG_SEVERITY_NOTIFICATION,
+                              0, nullptr, GL_FALSE);
     }
 
     glfwSetFramebufferSizeCallback(window, framebufferSizeCallback);
@@ -291,6 +303,7 @@ int main() {
                 shadowMap.resolution(), shadowMap.resolution(), sceneRadius);
 
     Camera camera;
+    GpuProfiler profiler;
 
     PointLight pointLights[kPointLightCount];
     for (int i = 0; i < kPointLightCount; ++i) {
@@ -333,7 +346,11 @@ int main() {
         const glm::mat4 lightSpace =
             shadowMap.lightSpaceMatrix(sunDirection, sceneCentre, sceneRadius);
 
+        profiler.beginFrame();
+        profiler.push("frame");
+
         // ---- pass 1: depth from the sun's point of view -----------------
+        profiler.push("shadow pass");
         shadowMap.beginPass();
         depth.use();
         depth.setMat4("uLightSpace", lightSpace);
@@ -346,16 +363,18 @@ int main() {
                            GL_UNSIGNED_INT, nullptr);
         }
         shadowMap.endPass(width, height);
+        profiler.pop();
 
         // ---- pass 2: the camera's view, reading that depth --------------
+        profiler.push("main pass");
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         basic.use();
         basic.setMat4("uLightSpace", lightSpace);
 
         // texture unit 0 holds the shadow map for this pass
-        shadowMap.bindTexture(0);
-        basic.setInt("uShadowMap", 0);
+        shadowMap.bindTexture(kShadowTextureUnit);
+        basic.setInt("uShadowMap", static_cast<int>(kShadowTextureUnit));
         basic.setFloat("uShadowBias", 0.0025f);
         basic.setInt("uShadowPCF", gShadowPCF ? 1 : 0);
         basic.setInt("uShadowDebug", gShadowDebug ? 1 : 0);
@@ -395,17 +414,42 @@ int main() {
                            GL_UNSIGNED_INT, nullptr);
         }
 
+        profiler.pop();   // main pass
+        profiler.pop();   // frame
+        profiler.endFrame();
+
+        if (gDumpTimings) {
+            gDumpTimings = false;
+            std::printf("\n--- gpu breakdown ---\n");
+            for (const GpuProfiler::Result& r : profiler.results()) {
+                std::printf("%*s%-14s %7.3f ms gpu   %7.3f ms cpu\n",
+                            r.depth * 2, "", r.name, r.gpuMs, r.cpuMs);
+            }
+        }
+
         glfwSwapBuffers(window);
 
         framesThisSec++;
         titleCooldown += deltaSeconds;
         if (titleCooldown >= 0.5) {
             const double msPerFrame = (titleCooldown * 1000.0) / framesThisSec;
-            char title[160];
+
+            double shadowMs = 0.0, mainMs = 0.0, gpuMs = 0.0;
+            for (const GpuProfiler::Result& r : profiler.results()) {
+                if (r.depth != 0) {
+                    if (r.name[0] == 's') shadowMs = r.gpuMs;
+                    else                  mainMs   = r.gpuMs;
+                } else {
+                    gpuMs = r.gpuMs;
+                }
+            }
+
+            char title[256];
             std::snprintf(title, sizeof(title),
-                          "frametime - %.2f ms (%.0f fps) - %zu cubes, %zu draws - PCF %s [F1] - debug %s [F2]",
-                          msPerFrame, framesThisSec / titleCooldown,
-                          models.size(), models.size() * 2,
+                          "frametime - cpu %.2f ms - gpu %.2f ms (shadow %.2f / main %.2f) - "
+                          "%zu draws - PCF %s [F1] - debug %s [F2] - dump [F3]",
+                          msPerFrame, gpuMs, shadowMs, mainMs,
+                          models.size() * 2,
                           gShadowPCF ? "on" : "off",
                           gShadowDebug ? "on" : "off");
             glfwSetWindowTitle(window, title);

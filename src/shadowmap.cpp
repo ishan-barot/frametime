@@ -42,9 +42,11 @@ ShadowMap::~ShadowMap() {
 }
 
 void ShadowMap::beginPass() {
-    // unbind before we render into it, otherwise the texture is bound for
-    // reading and writing at the same time, which the driver warns about
-    glBindTextureUnit(0, 0);
+    // the shadow texture lives on unit 1 during the main pass. detach it
+    // before we render into it, otherwise it is bound for reading and writing
+    // at the same time, which is a feedback loop and undefined behaviour
+    glBindTextureUnit(kShadowTextureUnit, 0);
+
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
     glViewport(0, 0, resolution_, resolution_);
     glClear(GL_DEPTH_BUFFER_BIT);
