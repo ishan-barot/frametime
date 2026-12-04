@@ -13,6 +13,7 @@ add_executable(frametime
   src/main.cpp
   src/shader.cpp
   src/camera.cpp
+  src/shadowmap.cpp
 )
 
 target_include_directories(frametime PRIVATE src)

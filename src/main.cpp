@@ -1,4 +1,5 @@
-// frametime - M3: blinn-phong lighting, one sun plus four moving point lights
+// frametime - M4: shadow mapping. two passes: depth from the sun, then the
+// main pass which looks up that depth to decide what is in shadow
 // right mouse to look, wasd to move, q/e down and up, shift to sprint, esc quits
 
 #include <glad/glad.h>
@@ -16,6 +17,7 @@
 
 #include "camera.h"
 #include "shader.h"
+#include "shadowmap.h"
 
 #ifndef FRAMETIME_SHADER_DIR
 #define FRAMETIME_SHADER_DIR "shaders"
@@ -84,10 +86,17 @@ void framebufferSizeCallback(GLFWwindow* /*window*/, int width, int height) {
     glViewport(0, 0, width, height);
 }
 
+// toggled from the keyboard so you can see what each one costs in the title
+// bar without rebuilding
+bool gShadowPCF   = true;
+bool gShadowDebug = false;
+
 void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
-    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
-        glfwSetWindowShouldClose(window, GLFW_TRUE);
-    }
+    if (action != GLFW_PRESS) return;
+
+    if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(window, GLFW_TRUE);
+    if (key == GLFW_KEY_F1)     gShadowPCF   = !gShadowPCF;
+    if (key == GLFW_KEY_F2)     gShadowDebug = !gShadowDebug;
 }
 
 // a unit cube as 24 vertices, not 8. each corner appears three times because
@@ -264,12 +273,22 @@ int main() {
     // ---- shaders --------------------------------------------------------
     const std::filesystem::path shaderDir(FRAMETIME_SHADER_DIR);
     Shader basic(shaderDir / "basic.vert", shaderDir / "basic.frag");
-    if (!basic.valid()) {
+    Shader depth(shaderDir / "depth.vert", shaderDir / "depth.frag");
+    if (!basic.valid() || !depth.valid()) {
         std::fprintf(stderr, "shaders failed to build at startup\n");
         glfwDestroyWindow(window);
         glfwTerminate();
         return EXIT_FAILURE;
     }
+
+    ShadowMap shadowMap(2048);
+
+    // the light's projection box has to contain the whole scene. too small and
+    // shadows get clipped at the edges, too large and they turn blocky
+    const glm::vec3 sceneCentre{0.0f, 0.0f, 0.0f};
+    const float     sceneRadius = (kGridSide * kGridSpacing) * 0.75f;
+    std::printf("shadow map: %dx%d, scene radius %.1f\n",
+                shadowMap.resolution(), shadowMap.resolution(), sceneRadius);
 
     Camera camera;
 
@@ -290,13 +309,12 @@ int main() {
 
         glfwPollEvents();
         basic.reloadIfChanged(now);
+        depth.reloadIfChanged(now);
         camera.update(window, static_cast<float>(deltaSeconds));
 
         glfwGetFramebufferSize(window, &width, &height);
         const float aspect = static_cast<float>(width) /
                              static_cast<float>(height > 0 ? height : 1);
-
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         // walk the lights around the grid. radius differs per light so they
         // drift apart instead of orbiting in lockstep
@@ -311,14 +329,44 @@ int main() {
             };
         }
 
+        const glm::vec3 sunDirection = glm::normalize(glm::vec3{0.35f, 0.85f, 0.4f});
+        const glm::mat4 lightSpace =
+            shadowMap.lightSpaceMatrix(sunDirection, sceneCentre, sceneRadius);
+
+        // ---- pass 1: depth from the sun's point of view -----------------
+        shadowMap.beginPass();
+        depth.use();
+        depth.setMat4("uLightSpace", lightSpace);
+
+        glBindVertexArray(vao);
+        for (const glm::mat4& model : models) {
+            depth.setMat4("uModel", model);
+            glDrawElements(GL_TRIANGLES,
+                           static_cast<GLsizei>(cubeIndices.size()),
+                           GL_UNSIGNED_INT, nullptr);
+        }
+        shadowMap.endPass(width, height);
+
+        // ---- pass 2: the camera's view, reading that depth --------------
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
         basic.use();
+        basic.setMat4("uLightSpace", lightSpace);
+
+        // texture unit 0 holds the shadow map for this pass
+        shadowMap.bindTexture(0);
+        basic.setInt("uShadowMap", 0);
+        basic.setFloat("uShadowBias", 0.0025f);
+        basic.setInt("uShadowPCF", gShadowPCF ? 1 : 0);
+        basic.setInt("uShadowDebug", gShadowDebug ? 1 : 0);
+
         basic.setMat4("uView", camera.view());
         basic.setMat4("uProjection", camera.projection(aspect));
 
         // the eye position is what makes specular highlights move with you
         basic.setVec3("uViewPos", camera.position());
 
-        basic.setVec3("uSunDirection", glm::normalize(glm::vec3{0.35f, 0.85f, 0.4f}));
+        basic.setVec3("uSunDirection", sunDirection);
         basic.setVec3("uSunColour", {0.95f, 0.92f, 0.85f});
         basic.setVec3("uAmbient", {0.08f, 0.09f, 0.12f});
 
@@ -355,9 +403,11 @@ int main() {
             const double msPerFrame = (titleCooldown * 1000.0) / framesThisSec;
             char title[160];
             std::snprintf(title, sizeof(title),
-                          "frametime - %.2f ms (%.0f fps) - %zu cubes, %zu draws",
+                          "frametime - %.2f ms (%.0f fps) - %zu cubes, %zu draws - PCF %s [F1] - debug %s [F2]",
                           msPerFrame, framesThisSec / titleCooldown,
-                          models.size(), models.size());
+                          models.size(), models.size() * 2,
+                          gShadowPCF ? "on" : "off",
+                          gShadowDebug ? "on" : "off");
             glfwSetWindowTitle(window, title);
             titleCooldown = 0.0;
             framesThisSec = 0;
